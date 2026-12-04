@@ -5,6 +5,9 @@ import time
 import re
 import subprocess
 import shutil
+from http.cookiejar import MozillaCookieJar
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import sqlite3
 import json
 import asyncio
@@ -39,24 +42,35 @@ if not BOT_TOKEN:
 # ====================== CONFIG ======================
 ADMIN_USERNAME = "pvnuo"
 DAILY_FREE_LIMIT = 5
-DATA_DIR = os.getenv("DATA_DIR", ".")
+DATA_DIR = os.getenv("DATA_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "."
 DB_FILE = os.path.join(DATA_DIR, "bot_data.db")
 LIFETIME_FREE_FILE = os.path.join(DATA_DIR, "lifetime_free.json")
 
 CHANNEL_ID = -1004344831643
 
-HARDCODED_LIFETIME_FREE = [
+INITIAL_LIFETIME_FREE = [
+    1191965805,  # @eattie
+    1648712789,  # @NotAyte
     5375098801,  # @dvenfr
+    5661927689,  # @Dhruv_Parmar4863
     6239058533,  # @guykatri
     6758059603,  # @uqvie
+    7363908717,  # @tgekaiva
     7568357675,  # @timhinh
     7592440493,  # @Xzen80
     7702852287,  # @thetronerr
+    7744618132,  # Mohd Bilal
+    7769391222,  # @coolkpil
+    7954041518,  # @floxiol
     8039553042,  # @Mujutg
     8120598671,  # @therealr1cky
+    8177017492,  # @oye_yashasvi
     8204082531,  # @novasalot
     8515030771,  # @ONlySolo0017
-    8675984996,  # @yapflx
+    8540513837,  # @aaravbambha
+    8675984996,  # @yapxf
+    8726531459,  # @kysfrr
+    8933599082,  # @gghtfda
 ]
 # ====================================================
 
@@ -109,22 +123,6 @@ def save_lifetime_free_json(user_ids: list):
     except Exception as e:
         print(f"lifetime_free.json save error: {e}", flush=True)
 
-def sync_lifetime_free_from_json():
-    ids = load_lifetime_free_json()
-    for uid in HARDCODED_LIFETIME_FREE:
-        if uid not in ids:
-            ids.append(uid)
-    if not ids:
-        return
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    for uid in ids:
-        c.execute("INSERT OR IGNORE INTO lifetime_free (user_id) VALUES (?)", (uid,))
-    conn.commit()
-    conn.close()
-    save_lifetime_free_json(ids)
-    print(f"Restored {len(ids)} lifetime free users from JSON + Hardcoded", flush=True)
-
 # ------------------------------------------------------
 # Database
 # ------------------------------------------------------
@@ -164,9 +162,18 @@ def init_db():
         )
     """)
     c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('global_free', '0')")
+    # Import legacy grants and the supplied roster once, in the same transaction.
+    c.execute("INSERT OR IGNORE INTO settings VALUES ('lifetime_roster_v1', '1')")
+    if c.rowcount:
+        ids = set(load_lifetime_free_json())
+        c.executemany("INSERT OR IGNORE INTO lifetime_free VALUES (?)", ((uid,) for uid in ids))
+    c.executemany(
+        "INSERT OR IGNORE INTO lifetime_free (user_id) VALUES (?)",
+        ((user_id,) for user_id in INITIAL_LIFETIME_FREE),
+    )
     conn.commit()
     conn.close()
-    sync_lifetime_free_from_json()
+    save_lifetime_free_json(get_lifetime_free_list())
 
 def is_global_free() -> bool:
     conn = sqlite3.connect(DB_FILE)
@@ -185,8 +192,6 @@ def set_global_free(enabled: bool):
     conn.close()
 
 def is_lifetime_free(user_id: int) -> bool:
-    if user_id in HARDCODED_LIFETIME_FREE:
-        return True
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("SELECT 1 FROM lifetime_free WHERE user_id = ?", (user_id,))
@@ -200,10 +205,7 @@ def add_lifetime_free(user_id: int):
     c.execute("INSERT OR IGNORE INTO lifetime_free (user_id) VALUES (?)", (user_id,))
     conn.commit()
     conn.close()
-    ids = load_lifetime_free_json()
-    if user_id not in ids:
-        ids.append(user_id)
-        save_lifetime_free_json(ids)
+    save_lifetime_free_json(get_lifetime_free_list())
 
 def remove_lifetime_free(user_id: int):
     conn = sqlite3.connect(DB_FILE)
@@ -211,9 +213,7 @@ def remove_lifetime_free(user_id: int):
     c.execute("DELETE FROM lifetime_free WHERE user_id = ?", (user_id,))
     conn.commit()
     conn.close()
-    ids = load_lifetime_free_json()
-    ids = [x for x in ids if x != user_id]
-    save_lifetime_free_json(ids)
+    save_lifetime_free_json(get_lifetime_free_list())
 
 def get_lifetime_free_list() -> list:
     conn = sqlite3.connect(DB_FILE)
@@ -297,6 +297,10 @@ def can_use_bot(user_id: int, username: str = None) -> tuple[bool, str]:
     )
 
 # ---------- Yellow Mode preference ----------
+YELLOW_IMAGE = "mirror_yellow"
+YELLOW_VIDEO = "mirror_yellow_12s"
+YELLOW_MODES = (YELLOW_IMAGE, YELLOW_VIDEO)
+
 def get_user_mode(user_id: int) -> str:
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
@@ -754,12 +758,13 @@ async def freeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if target.isdigit():
             target_id = int(target)
-            chat = await context.bot.get_chat(target_id)
+            target_label = str(target_id)
         else:
             chat = await context.bot.get_chat(f"@{target}")
             target_id = chat.id
+            target_label = f"@{chat.username}" if chat.username else str(target_id)
         add_lifetime_free(target_id)
-        await update.message.reply_text(f"✅ @{chat.username or target_id} now has lifetime unlimited access (saved permanently).")
+        await update.message.reply_text(f"✅ {target_label} now has lifetime unlimited access (saved permanently).")
         try:
             await context.bot.send_message(
                 chat_id=target_id,
@@ -792,12 +797,13 @@ async def removefree(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if target.isdigit():
             target_id = int(target)
-            chat = await context.bot.get_chat(target_id)
+            target_label = str(target_id)
         else:
             chat = await context.bot.get_chat(f"@{target}")
             target_id = chat.id
+            target_label = f"@{chat.username}" if chat.username else str(target_id)
         remove_lifetime_free(target_id)
-        await update.message.reply_text(f"✅ Removed lifetime free from @{chat.username or target_id}")
+        await update.message.reply_text(f"✅ Removed lifetime free from {target_label}")
         try:
             await context.bot.send_message(
                 chat_id=target_id,
@@ -859,12 +865,14 @@ async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------------------------------
 # Keyboard
 # ------------------------------------------------------
-def get_user_keyboard(username: str = None):
+def get_user_keyboard(username: str = None, user_id: int = None):
     keyboard = [
         [KeyboardButton("How to use"), KeyboardButton("About")],
         [KeyboardButton("Buy"), KeyboardButton("Help")],
         [KeyboardButton("Yellow Mode")],
     ]
+    if user_id is not None and get_user_mode(user_id) in YELLOW_MODES:
+        keyboard.append([KeyboardButton("Only Image"), KeyboardButton("12 sec Video")])
     if username and username.lower() == ADMIN_USERNAME.lower():
         keyboard.append([KeyboardButton("Status"), KeyboardButton("Free All")])
         keyboard.append([KeyboardButton("Remove Free All"), KeyboardButton("Free User")])
@@ -915,7 +923,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_custom("6201528571756815592")
 
     text = "".join(text_parts)
-    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username if update.effective_user else None))
+    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username, update.effective_user.id) if update.effective_user else get_user_keyboard())
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text_parts = []
@@ -961,7 +969,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_text("For any help contact @pvnuo")
 
     text = "".join(text_parts)
-    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username if update.effective_user else None))
+    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username, update.effective_user.id) if update.effective_user else get_user_keyboard())
 
 async def about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text_parts = []
@@ -1001,7 +1009,7 @@ async def about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_custom("6201528571756815592")
 
     text = "".join(text_parts)
-    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username if update.effective_user else None))
+    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username, update.effective_user.id) if update.effective_user else get_user_keyboard())
 
 async def how(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text_parts = []
@@ -1031,7 +1039,7 @@ async def how(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_text("   • Press the Yellow Mode button to turn it ON.\n")
     add_text("   • When ON:\n")
     add_text("     - Videos get stronger yellowish filter + thin silver border\n")
-    add_text("     - Images get thin silver border\n")
+    add_text("     - Images get a thin silver border. Choose Only Image or 12 sec Video.\n")
     add_text("   • Press the button again to turn it OFF (back to normal processing).\n\n")
     add_text("3. Send Instagram / TikTok / Twitter-X link → bot downloads original quality media.\n")
     add_text("4. In groups you must mention the bot or reply to its message.\n\n")
@@ -1039,11 +1047,25 @@ async def how(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_text("For any help contact @pvnuo")
 
     text = "".join(text_parts)
-    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username if update.effective_user else None))
+    await update.message.reply_text(text, entities=entities, reply_markup=get_user_keyboard(update.effective_user.username, update.effective_user.id) if update.effective_user else get_user_keyboard())
 
 # ------------------------------------------------------
 # Image handler
 # ------------------------------------------------------
+def render_still_video(jpeg: bytes, destination: str):
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "image2pipe", "-framerate", "24", "-i", "pipe:0",
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,tpad=stop_mode=clone:stop_duration=12",
+            "-t", "12", "-an", "-c:v", "libx264", "-preset", "veryfast",
+            "-tune", "stillimage", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", destination,
+        ],
+        input=jpeg, check=True, timeout=180,
+    )
+
+
 async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message or update.channel_post or update.message
     if not message:
@@ -1086,19 +1108,31 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                 image_bytes = await file.download_as_bytearray()
                 image = Image.open(io.BytesIO(image_bytes))
-                result = enhance_image(image, mode=mode)
+                result = enhance_image(image, mode=YELLOW_IMAGE if mode == YELLOW_VIDEO else mode)
                 output = io.BytesIO()
                 quality = random.randint(93, 97)
                 result.save(output, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=0)
                 output.seek(0)
-                elapsed = round(time.time() - start_time, 2)
-                await message.reply_photo(
-                    photo=output,
-                    caption=f"✅ Unique version ready\n⏱ {elapsed}s | Quality: {quality}",
-                )
+                if mode == YELLOW_VIDEO:
+                    with TemporaryDirectory() as directory:
+                        path = str(Path(directory) / "yellow-mode.mp4")
+                        await asyncio.to_thread(render_still_video, output.getvalue(), path)
+                        sent = await safe_send_video(
+                            message, path, "✅ Yellow Mode · 12 sec",
+                            Path(directory).name, also_to_channel=is_admin, context=context,
+                        )
+                        if not sent:
+                            await status_msg.edit_text("❌ Failed to send the 12-second video.")
+                            return
+                else:
+                    elapsed = round(time.time() - start_time, 2)
+                    await message.reply_photo(
+                        photo=output,
+                        caption=f"✅ Unique version ready\n⏱ {elapsed}s | Quality: {quality}",
+                    )
                 increment_usage(user_id)
 
-                if is_admin:
+                if is_admin and mode != YELLOW_VIDEO:
                     try:
                         output.seek(0)
                         await context.bot.send_photo(
@@ -1175,6 +1209,8 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_channel = message.chat and message.chat.id == CHANNEL_ID
 
     mode = get_user_mode(user_id) if not is_channel else "normal"
+    if mode == YELLOW_VIDEO:
+        mode = YELLOW_IMAGE
     is_admin = bool(username and username.lower() == ADMIN_USERNAME.lower())
 
     if not is_channel:
@@ -1312,41 +1348,31 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------------------------------
 # Instagram Download
 # ------------------------------------------------------
+def instagram_cookie_file(private_dir):
+    """Use a per-download copy because downloaders may rewrite their cookie jar."""
+    dest = Path(private_dir) / "cookies.txt"
+    secret = os.getenv("INSTAGRAM_COOKIES")
+    if secret and secret.strip():
+        dest.write_text(secret.strip() + "\n", encoding="utf-8")
+        return str(dest)
+    for root in (Path.cwd(), Path(DATA_DIR), Path(__file__).resolve().parent, Path("/app"), Path("/workspace")):
+        for name in ("cookies/cookies.txt", "cookies.txt", "instagram_cookies.txt", "cookies"):
+            candidate = root / name
+            if candidate.is_file() and candidate.stat().st_size:
+                shutil.copyfile(candidate, dest)
+                return str(dest)
+    return None
+
+
 def download_instagram(url: str, unique_id: str):
-    """Multi-fallback Instagram downloader with cookies support"""
+    with TemporaryDirectory() as private_dir:
+        return _download_instagram(url, unique_id, instagram_cookie_file(private_dir))
+
+
+def _download_instagram(url, unique_id, cookiefile):
     paths = []
     folder = f"temp_{unique_id}"
     os.makedirs(folder, exist_ok=True)
-
-    # look for cookies file (put cookies.txt next to bot.py)
-    cookie_candidates = [
-        "cookies.txt",
-        "cookies",
-        "instagram_cookies.txt",
-        os.path.join(DATA_DIR, "cookies.txt"),
-        os.path.join(DATA_DIR, "cookies"),
-        os.path.join(DATA_DIR, "instagram_cookies.txt"),
-        os.path.join(os.getcwd(), "cookies.txt"),
-        os.path.join(os.getcwd(), "cookies"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies"),
-        "/app/cookies.txt",
-        "/app/cookies",
-        "/workspace/cookies.txt",
-        "/workspace/cookies",
-    ]
-    cookiefile = None
-    print(f"[IG] cwd={os.getcwd()} files={os.listdir('.')[:30]}", flush=True)
-    for c in cookie_candidates:
-        try:
-            if os.path.exists(c) and os.path.getsize(c) > 50:
-                cookiefile = c
-                print(f"[IG] using cookies: {c}", flush=True)
-                break
-        except Exception:
-            pass
-    if not cookiefile:
-        print("[IG] NO cookies.txt found in any path", flush=True)
 
     common_headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
@@ -1440,9 +1466,14 @@ def download_instagram(url: str, unique_id: str):
         )
         if cookiefile:
             try:
-                L.load_session_from_file("instagram", cookiefile)
-            except Exception:
-                pass
+                jar = MozillaCookieJar(cookiefile)
+                jar.load(ignore_discard=True)
+                cookies = {c.name: c.value for c in jar if
+                           c.domain.lstrip(".") == "instagram.com" or c.domain.endswith(".instagram.com")}
+                if cookies.get("sessionid") and cookies.get("csrftoken"):
+                    L.load_session("instagram", cookies)
+            except (OSError, ValueError):
+                print("[IG] Could not read Instagram cookie file for Instaloader.", flush=True)
         shortcode = None
         if "/p/" in url:
             shortcode = url.split("/p/")[1].split("/")[0].split("?")[0]
@@ -1791,21 +1822,32 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "Yellow Mode":
         current = get_user_mode(user_id)
-        if current == "mirror_yellow":
+        if current in YELLOW_MODES:
             set_user_mode(user_id, "normal")
             await message.reply_text(
                 "Yellow Mode OFF.\n"
-                "Videos and images will now use normal processing (no yellow filter, no silver border)."
+                "Videos and images will now use normal processing (no yellow filter, no silver border).",
+                reply_markup=get_user_keyboard(username, user_id),
             )
         else:
-            set_user_mode(user_id, "mirror_yellow")
+            set_user_mode(user_id, YELLOW_IMAGE)
             await message.reply_text(
                 "Yellow Mode ON ✅\n\n"
                 "From now on:\n"
                 "• Videos → Mild warm yellow + Silver Border + all existing features\n"
                 "• Images → Silver Border + all existing features\n\n"
-                "Press Yellow Mode again to turn it off."
+                "Image output: Only Image. Select 12 sec Video to receive each processed image as a video.\n"
+                "Press Yellow Mode again to turn it off.",
+                reply_markup=get_user_keyboard(username, user_id),
             )
+        return
+
+    if text in ("Only Image", "12 sec Video"):
+        if get_user_mode(user_id) not in YELLOW_MODES:
+            await message.reply_text("Turn on Yellow Mode first.")
+            return
+        set_user_mode(user_id, YELLOW_VIDEO if text == "12 sec Video" else YELLOW_IMAGE)
+        await message.reply_text(f"Yellow Mode image output: {text} ✅")
         return
 
     if not text.startswith("http"):
@@ -1818,7 +1860,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "In groups: You must mention me with the photo, video or link.\n"
             "In the channel: just post — bot processes and deletes the original.\n\n"
             "For any help contact @pvnuo",
-            reply_markup=get_user_keyboard(username)
+            reply_markup=get_user_keyboard(username, user_id)
         )
         return
 
@@ -1883,7 +1925,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         unique_id = str(int(time.time() * 1000))
         paths = []
         try:
-            paths = download_instagram(clean_url, unique_id)
+            paths = await asyncio.to_thread(download_instagram, clean_url, unique_id)
             if not paths:
                 ydl_opts = {
                     "outtmpl": f"ig_{unique_id}.%(ext)s",
@@ -2008,21 +2050,6 @@ def main():
     except Exception as e:
         print(f"UpdateType.CHANNEL_POST not available: {e}", flush=True)
 
-    async def channel_post_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        post = update.channel_post
-        if not post:
-            return
-        if post.chat.id != CHANNEL_ID:
-            return
-        if post.photo or (post.document and post.document.mime_type and "image" in (post.document.mime_type or "")):
-            await handle_image(update, context)
-        elif post.video or (post.document and post.document.mime_type and "video" in (post.document.mime_type or "")):
-            await handle_video(update, context)
-        elif post.text:
-            await handle_text(update, context)
-
-    app.add_handler(TypeHandler(Update, channel_post_router), group=1)
-
     async def raw_update_logger(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kind = "channel_post" if update.channel_post else (
             "message" if update.message else (
@@ -2035,7 +2062,7 @@ def main():
 
     print("Bot started successfully...", flush=True)
     print(f"Channel mode active for ID: {CHANNEL_ID}", flush=True)
-    print(f"Hardcoded lifetime free: {HARDCODED_LIFETIME_FREE}", flush=True)
+    print(f"Lifetime free users: {len(get_lifetime_free_list())}", flush=True)
     app.run_polling(
         drop_pending_updates=True,
         allowed_updates=["message", "channel_post", "edited_channel_post"]
